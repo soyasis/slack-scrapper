@@ -25,7 +25,7 @@ Open Slack in your browser (`https://app.slack.com`), then:
    ```
    Replace `YOUR_TEAM_ID` with the workspace ID from your Slack URL (`https://app.slack.com/client/TXXXXXXXX/...` — the `T...` part). Copy the `xoxc-...` value.
 
-3. **`SLACK_WORKSPACE_URL`** — Your workspace API base URL, e.g. `https://dbtcommunity.slack.com`
+3. **`SLACK_WORKSPACE_URL`** — Your workspace's `{name}.slack.com` URL (NOT `app.slack.com`). Example: `https://dbtcommunity.slack.com`. You can find it in Slack → Settings → About this workspace.
 
 ## Usage
 
