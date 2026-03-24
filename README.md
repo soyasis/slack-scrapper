@@ -79,7 +79,8 @@ output/
 └── dbtcommunity/
     ├── leading-data-teams_members.csv
     ├── tools-looker_members.csv
-    ├── crossref_leading-data-teams_x_tools-looker.csv
+    ├── crossref/
+    │   └── leading-data-teams_x_tools-looker.csv
     ├── user_history/
     │   ├── user_U01ABC_history.csv
     │   └── user_U02DEF_history.csv
@@ -91,7 +92,7 @@ output/
 | Command | Output |
 |---------|--------|
 | extract | `{channel}_members.csv` per channel |
-| crossref | `crossref_{channel_a}_x_{channel_b}.csv` |
+| crossref | `crossref/{channel_a}_x_{channel_b}.csv` |
 | history | `user_history/user_{id}_history.csv` per user |
 
 Profiles and channel mappings are cached in `.cache/` — re-runs skip already-fetched data.
