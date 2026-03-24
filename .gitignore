@@ -2,9 +2,13 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.DS_Store
 
 # Claude docs
 _docs/
+
+# Scraper output
+output/
 
 # C extensions
 *.so
