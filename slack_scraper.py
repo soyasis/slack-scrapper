@@ -571,8 +571,9 @@ def cmd_crossref(channel_a_name, channel_b_name, workspace=None):
         "id", "firstName", "lastName", "fullName", "title", "displayName",
         "email", "timezone", "channel_a", "channel_b", "profile_url",
     ]
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    crossref_path = os.path.join(OUTPUT_DIR, f"crossref_{channel_a_name}_x_{channel_b_name}.csv")
+    crossref_dir = os.path.join(OUTPUT_DIR, "crossref")
+    os.makedirs(crossref_dir, exist_ok=True)
+    crossref_path = os.path.join(crossref_dir, f"{channel_a_name}_x_{channel_b_name}.csv")
     with open(crossref_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=crossref_columns)
         writer.writeheader()
@@ -653,6 +654,41 @@ def cmd_history(user_ids_str, limit, token, cookie, workspace_url):
             total_in_response = data.get("messages", {}).get("total", 0)
             if len(messages) >= total_in_response:
                 break
+
+        # Resolve missing channel names
+        channel_cache = load_cache(CHANNEL_CACHE_PATH)
+        # Build reverse lookup: id → name
+        id_to_name = {v: k for k, v in channel_cache.items()}
+        unresolved_ids = set()
+        for msg in messages:
+            if not msg["channel_name"] and msg["channel"]:
+                unresolved_ids.add(msg["channel"])
+
+        # Fetch names for unresolved channels (one API call each, cached)
+        for ch_id in unresolved_ids:
+            if ch_id in id_to_name:
+                continue
+            try:
+                data = slack_api_call("conversations.info", token, cookie, workspace_url, {"channel": ch_id})
+                ch_name = data.get("channel", {}).get("name", "")
+                if ch_name:
+                    id_to_name[ch_id] = ch_name
+                    channel_cache[ch_name] = ch_id
+            except Exception:
+                pass
+        if unresolved_ids:
+            save_cache(CHANNEL_CACHE_PATH, channel_cache)
+
+        # Fill in channel names
+        for msg in messages:
+            if not msg["channel_name"]:
+                ch = msg["channel"]
+                if ch in id_to_name:
+                    msg["channel_name"] = id_to_name[ch]
+                elif ch.startswith("D"):
+                    msg["channel_name"] = "DM"
+                elif ch.startswith("G"):
+                    msg["channel_name"] = "group-DM"
 
         # Write CSV
         if messages:
