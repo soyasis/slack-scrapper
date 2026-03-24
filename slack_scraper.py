@@ -76,9 +76,9 @@ CSV_COLUMNS = [
     "lastUpdate", "query", "channel",
 ]
 
-# Rate limiting: max 10 concurrent requests
-REQUEST_SEMAPHORE = Semaphore(10)
-REQUEST_DELAY = 0.1  # seconds between requests per worker
+# Rate limiting: max 3 concurrent requests
+REQUEST_SEMAPHORE = Semaphore(3)
+REQUEST_DELAY = 1.0  # seconds between requests per worker
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +160,7 @@ def get_xoxc_token(cookie, workspace_url):
     return None
 
 
-def slack_api_call(endpoint, token, cookie, workspace_url, params=None, max_retries=3):
+def slack_api_call(endpoint, token, cookie, workspace_url, params=None, max_retries=5):
     """
     Make a POST request to Slack's internal API.
 
@@ -185,8 +185,9 @@ def slack_api_call(endpoint, token, cookie, workspace_url, params=None, max_retr
 
             if resp.status_code == 429:
                 retry_after = int(resp.headers.get("Retry-After", 5))
-                print(f"  Rate limited. Waiting {retry_after}s...")
-                time.sleep(retry_after)
+                backoff = retry_after + (attempt * 2)  # exponential backoff
+                print(f"  Rate limited. Waiting {backoff}s (attempt {attempt + 1}/{max_retries})...")
+                time.sleep(backoff)
                 continue
 
             if resp.status_code in (401, 403):
@@ -206,8 +207,9 @@ def slack_api_call(endpoint, token, cookie, workspace_url, params=None, max_retr
                     sys.exit(1)
                 if error == "ratelimited":
                     retry_after = int(resp.headers.get("Retry-After", 5))
-                    print(f"  Rate limited (API). Waiting {retry_after}s...")
-                    time.sleep(retry_after)
+                    backoff = retry_after + (attempt * 2)
+                    print(f"  Rate limited (API). Waiting {backoff}s (attempt {attempt + 1}/{max_retries})...")
+                    time.sleep(backoff)
                     continue
                 raise RuntimeError(f"Slack API error: {error}")
 
@@ -365,6 +367,32 @@ def cmd_extract(channels_str, token, cookie, workspace_url, dry_run=False):
         print("\n--dry-run: Auth OK, channels resolved. Exiting.")
         return
 
+    # Safety check: if multiple channels, warn about large ones
+    LARGE_CHANNEL_THRESHOLD = 500
+    if len(resolved) > 1:
+        # Peek at member counts before fetching profiles
+        large_channels = []
+        for ch_id, ch_name in resolved:
+            data = slack_api_call("conversations.info", token, cookie, workspace_url, {"channel": ch_id})
+            count = data.get("channel", {}).get("num_members", 0)
+            if count > LARGE_CHANNEL_THRESHOLD:
+                large_channels.append((ch_name, count))
+
+        if large_channels:
+            print(f"\n  WARNING: Large channels detected (>{LARGE_CHANNEL_THRESHOLD} members):")
+            for name, count in large_channels:
+                print(f"    #{name}: {count} members")
+            print(f"\n  Extracting multiple large channels in one run may trigger rate limits.")
+            print(f"  Recommendation: extract large channels one at a time.")
+            try:
+                answer = input("  Continue anyway? (y/N): ").strip().lower()
+                if answer != "y":
+                    print("  Aborted. Run each channel separately.")
+                    return
+            except (EOFError, KeyboardInterrupt):
+                print("\n  Aborted.")
+                return
+
     for ch_id, ch_name in resolved:
         print(f"\nExtracting members from #{ch_name} ({ch_id})...")
 
@@ -382,7 +410,7 @@ def cmd_extract(channels_str, token, cookie, workspace_url, dry_run=False):
             done_count = 0
             failed_ids = []
 
-            with ThreadPoolExecutor(max_workers=10) as executor:
+            with ThreadPoolExecutor(max_workers=3) as executor:
                 futures = {
                     executor.submit(fetch_profile, uid, token, cookie, workspace_url): uid
                     for uid in uncached_ids
@@ -824,3 +852,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+)
