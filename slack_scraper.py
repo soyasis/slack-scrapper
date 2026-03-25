@@ -9,6 +9,8 @@ Usage:
     python slack_scraper.py extract --channels "channel-name" [--dry-run]
     python slack_scraper.py crossref [--channel-a "ch1" --channel-b "ch2"]
     python slack_scraper.py history --user-ids "U01ABC,U02DEF" [--limit 100]
+    python slack_scraper.py prospect [--keywords "budget,renewal"] [--days 90]
+    python slack_scraper.py enrich --input "path/to/shortlist.csv" [--delay 5] [--limit 20]
 """
 
 import argparse
@@ -20,6 +22,9 @@ import sys
 import tempfile
 import time
 import urllib.parse
+from datetime import datetime, timezone
+import subprocess
+import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Semaphore
 
@@ -79,6 +84,48 @@ CSV_COLUMNS = [
 # Rate limiting: max 3 concurrent requests
 REQUEST_SEMAPHORE = Semaphore(3)
 REQUEST_DELAY = 1.0  # seconds between requests per worker
+
+# ---------------------------------------------------------------------------
+# Prospect keyword presets
+# ---------------------------------------------------------------------------
+
+PROSPECT_KEYWORDS = {
+    "frustration": {
+        "signal_score": 1.0,
+        "keywords": [
+            "expensive", "pricing", "cost too", "frustrating", "slow",
+            "broken", "hate", "annoying", "workaround", "missing feature",
+            "deal breaker", "painful", "clunky", "nightmare",
+            "switching from", "migrating away", "dropping", "canceling",
+        ],
+    },
+    "migration": {
+        "signal_score": 0.9,
+        "keywords": [
+            "migrating from", "moving away from", "replacing metabase",
+            "replacing looker", "dbt metrics layer", "semantic layer",
+            "self-serve analytics",
+        ],
+    },
+    "evaluation": {
+        "signal_score": 0.8,
+        "keywords": [
+            "lightdash", "preset", "hex", "mode analytics",
+            "which bi tool", "recommend a bi", "open source bi",
+            "evaluating", "comparison", "alternative to", "looking for",
+            "anyone tried", "thoughts on", "replaced looker",
+            "replaced metabase",
+        ],
+    },
+}
+
+# Title scoring for ICP matching
+TITLE_PATTERNS = [
+    (r"\b(head|vp|vice president|chief|cto|cdo|cao)\b", 1.0),
+    (r"\b(director)\b", 1.0),
+    (r"\b(manager|lead|principal)\b", 0.7),
+    (r"\b(senior|staff|sr\.)\b", 0.4),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -753,6 +800,948 @@ def cmd_history(user_ids_str, limit, token, cookie, workspace_url):
 
 
 # ---------------------------------------------------------------------------
+# Prospect command
+# ---------------------------------------------------------------------------
+
+def score_title(title):
+    """Score a Slack title against ICP title patterns. Returns 0.0-1.0."""
+    if not title:
+        return 0.2
+    title_lower = title.lower()
+    for pattern, score in TITLE_PATTERNS:
+        if re.search(pattern, title_lower):
+            return score
+    return 0.2
+
+
+def score_recency(ts_str, now=None):
+    """Score a message timestamp by recency. Returns 0.0-1.0."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    try:
+        msg_time = datetime.fromtimestamp(float(ts_str), tz=timezone.utc)
+        days_ago = (now - msg_time).days
+    except (ValueError, TypeError, OSError):
+        return 0.1
+    if days_ago < 30:
+        return 1.0
+    elif days_ago < 60:
+        return 0.7
+    elif days_ago < 90:
+        return 0.4
+    else:
+        return 0.1
+
+
+def score_prospect_match(ts_str, signal_score, title):
+    """Compute final prospect score: recency × 0.4 + signal × 0.4 + title × 0.2."""
+    recency = score_recency(ts_str)
+    title_s = score_title(title)
+    return round(recency * 0.4 + signal_score * 0.4 + title_s * 0.2, 3)
+
+
+def cmd_prospect(token, cookie, workspace_url, keywords_extra=None,
+                 keywords_only=None, days=90, limit=100):
+    """Search workspace for keyword signals and output a ranked prospect list."""
+
+    profile_cache = load_cache(PROFILE_CACHE_PATH)
+    channel_cache = load_cache(CHANNEL_CACHE_PATH)
+    id_to_channel = {v: k for k, v in channel_cache.items()}
+
+    # Build keyword list
+    keyword_groups = []
+    if keywords_only:
+        # Custom only — skip presets
+        for kw in keywords_only.split(","):
+            kw = kw.strip()
+            if kw:
+                keyword_groups.append((kw, "custom", 0.8))
+    else:
+        # Built-in presets
+        for group_name, group_data in PROSPECT_KEYWORDS.items():
+            for kw in group_data["keywords"]:
+                keyword_groups.append((kw, group_name, group_data["signal_score"]))
+        # Plus any custom additions
+        if keywords_extra:
+            for kw in keywords_extra.split(","):
+                kw = kw.strip()
+                if kw:
+                    keyword_groups.append((kw, "custom", 0.8))
+
+    print(f"\nSearching for {len(keyword_groups)} keywords (last {days} days)...")
+
+    # Build date filter
+    from datetime import timedelta
+    after_date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+
+    # Search for each keyword
+    all_matches = {}  # keyed by (user_id, ts) to dedupe
+    seen_user_ids = set()
+
+    for i, (keyword, group_name, signal_score) in enumerate(keyword_groups):
+        query = f'"{keyword}" after:{after_date}'
+        page = 1
+        found = 0
+
+        while found < limit:
+            count = min(limit - found, 100)
+            params = {
+                "query": query,
+                "count": str(count),
+                "sort": "timestamp",
+                "sort_dir": "desc",
+                "page": str(page),
+            }
+
+            try:
+                data = slack_api_call("search.messages", token, cookie, workspace_url, params)
+            except RuntimeError as e:
+                print(f"  Warning: search failed for '{keyword}': {e}")
+                break
+
+            matches = data.get("messages", {}).get("matches", [])
+            if not matches:
+                break
+
+            for msg in matches:
+                user_id = msg.get("user", "") or msg.get("username", "")
+                ts = msg.get("ts", "")
+                if not user_id or not ts:
+                    continue
+
+                dedup_key = (user_id, ts)
+                if dedup_key in all_matches:
+                    continue
+
+                ch_info = msg.get("channel", {})
+                ch_id = ch_info.get("id", "")
+                ch_name = ch_info.get("name", "")
+                if not ch_name and ch_id:
+                    ch_name = id_to_channel.get(ch_id, ch_id)
+
+                text = msg.get("text", "")
+                snippet = text[:200].replace("\n", " ").strip()
+
+                all_matches[dedup_key] = {
+                    "user_id": user_id,
+                    "ts": ts,
+                    "signal_type": group_name,
+                    "signal_score": signal_score,
+                    "keyword_matched": keyword,
+                    "message_snippet": snippet,
+                    "channel": ch_name,
+                    "channel_id": ch_id,
+                }
+                seen_user_ids.add(user_id)
+
+            found += len(matches)
+            total_available = data.get("messages", {}).get("total", 0)
+            if found >= total_available:
+                break
+            page += 1
+
+        if (i + 1) % 10 == 0 or i == len(keyword_groups) - 1:
+            print(f"  Searched {i + 1}/{len(keyword_groups)} keywords, {len(all_matches)} matches so far...")
+
+    print(f"\nFound {len(all_matches)} matching messages from {len(seen_user_ids)} unique users")
+
+    if not all_matches:
+        print("No matches found. Try broader keywords or a longer time window (--days).")
+        return
+
+    # Fetch profiles for all matched users
+    print(f"\nFetching profiles for {len(seen_user_ids)} users...")
+    user_profiles = {}
+    uncached = []
+    for uid in seen_user_ids:
+        if uid in profile_cache:
+            user_profiles[uid] = profile_cache[uid]
+        else:
+            uncached.append(uid)
+
+    if uncached:
+        print(f"  {len(user_profiles)} cached, {len(uncached)} to fetch...")
+        for j, uid in enumerate(uncached):
+            try:
+                user_data = fetch_profile(uid, token, cookie, workspace_url)
+                if user_data:
+                    profile_cache[uid] = user_data
+                    user_profiles[uid] = user_data
+            except Exception as e:
+                print(f"  Warning: could not fetch profile for {uid}: {e}")
+            if (j + 1) % 20 == 0:
+                print(f"    Fetched {j + 1}/{len(uncached)} profiles...")
+                save_cache(PROFILE_CACHE_PATH, profile_cache)
+        save_cache(PROFILE_CACHE_PATH, profile_cache)
+    else:
+        print(f"  All {len(user_profiles)} profiles cached.")
+
+    # Build prospect rows with scoring
+    prospect_rows = []
+    for (user_id, ts), match in all_matches.items():
+        profile = user_profiles.get(user_id, {}).get("profile", {})
+        full_name = profile.get("real_name", "")
+        title = profile.get("title", "")
+
+        msg_date = ""
+        try:
+            msg_date = datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+        except (ValueError, TypeError, OSError):
+            pass
+
+        linkedin_query = urllib.parse.quote(full_name) if full_name else ""
+        linkedin_url = f"https://www.linkedin.com/search/results/all/?keywords={linkedin_query}" if linkedin_query else ""
+
+        score = score_prospect_match(ts, match["signal_score"], title)
+
+        prospect_rows.append({
+            "user_id": user_id,
+            "fullName": full_name,
+            "title": title,
+            "score": score,
+            "signal_type": match["signal_type"],
+            "keyword_matched": match["keyword_matched"],
+            "message_snippet": match["message_snippet"],
+            "message_date": msg_date,
+            "channel": match["channel"],
+            "linkedin_search_url": linkedin_url,
+        })
+
+    # Sort by score descending
+    prospect_rows.sort(key=lambda r: r["score"], reverse=True)
+
+    # Deduplicate: keep best (highest score) message per user
+    best_per_user = {}
+    all_rows_per_user = {}
+    for row in prospect_rows:
+        uid = row["user_id"]
+        if uid not in best_per_user:
+            best_per_user[uid] = row
+            all_rows_per_user[uid] = [row]
+        else:
+            all_rows_per_user[uid].append(row)
+
+    # Output: all matches (not just best per user) — user can filter in spreadsheet
+    # But sort so best-per-user entries come first within each user group
+
+    # Write CSV
+    prospect_columns = [
+        "user_id", "fullName", "title", "score", "signal_type",
+        "keyword_matched", "message_snippet", "message_date", "channel",
+        "linkedin_search_url",
+    ]
+    prospect_dir = os.path.join(OUTPUT_DIR, "prospects")
+    os.makedirs(prospect_dir, exist_ok=True)
+    timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+    prospect_path = os.path.join(prospect_dir, f"prospects_{timestamp_str}.csv")
+
+    with open(prospect_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=prospect_columns)
+        writer.writeheader()
+        writer.writerows(prospect_rows)
+
+    print(f"\nWrote {len(prospect_rows)} matches to {prospect_path}")
+    print(f"Unique users: {len(best_per_user)}")
+
+    # Print top 20 (best per user)
+    print(f"\n{'='*80}")
+    print(f"TOP PROSPECTS (best match per user, ranked by score)")
+    print(f"{'='*80}")
+    top_users = sorted(best_per_user.values(), key=lambda r: r["score"], reverse=True)
+    for i, row in enumerate(top_users[:20]):
+        extra_count = len(all_rows_per_user[row["user_id"]]) - 1
+        extra_label = f" (+{extra_count} more matches)" if extra_count > 0 else ""
+        print(f"\n  #{i+1} [{row['score']:.2f}] {row['fullName'] or row['user_id']}")
+        if row["title"]:
+            print(f"       Title: {row['title']}")
+        print(f"       Signal: {row['signal_type']} ('{row['keyword_matched']}')")
+        print(f"       Date: {row['message_date']} in #{row['channel']}")
+        print(f"       Message: {row['message_snippet'][:120]}...")
+        if extra_label:
+            print(f"       {extra_label}")
+
+    print(f"\n{'='*80}")
+    print(f"Next steps:")
+    print(f"  1. Review the CSV: {prospect_path}")
+    print(f"  2. Deep-dive on top leads: python slack_scraper.py history --user-ids \"U01,U02,...\"")
+    print(f"  3. Enrich with LinkedIn data for company size and role verification")
+
+
+# ---------------------------------------------------------------------------
+# Enrich command — LinkedIn enrichment via headless browser (gstack browse)
+# ---------------------------------------------------------------------------
+#
+# Dependencies:
+#   - gstack browse binary: ~/.claude/skills/gstack/browse/dist/browse
+#   - bun runtime: ~/.bun/bin/bun (install: curl -fsSL https://bun.sh/install | bash)
+#   - A LinkedIn session: log in via `$BROWSE handoff` on first run
+#
+# Two-pass enrichment:
+#   Pass 1: Navigate to LinkedIn search URL → extract name, title, company, profile URL
+#   Pass 2: Navigate to profile page → extract experience details, company size
+# ---------------------------------------------------------------------------
+
+BROWSE_BIN = os.path.expanduser("~/.claude/skills/gstack/browse/dist/browse")
+BUN_PATH = os.path.expanduser("~/.bun/bin")
+try:
+    from ddgs import DDGS
+except ImportError:
+    DDGS = None  # pip install ddgs — only needed for enrich command
+
+ENRICH_COLUMNS = [
+    "user_id", "fullName", "title", "email", "tier", "bi_tool",
+    "linkedin_url", "linkedin_title", "linkedin_company", "company_size",
+    "match_status", "moved_date", "linkedin_search_url",
+]
+
+# LinkedIn page chrome that should never appear in extracted fields
+_LI_NOISE = [
+    "Are these results", "followers", "Ad Options", "Why am I", "Load more",
+    "mutual connection", "Show all people", "Feed post", "Manage your ad",
+    "Report this ad", "Help Center", "Privacy & Terms", "LinkedIn Corporation",
+    "people results", "From my network", "Past 24 hours", "Past week",
+]
+
+
+def sanitize_li_field(value, max_len=80):
+    """Clean a LinkedIn-extracted text field: strip page noise, truncate."""
+    if not value:
+        return ""
+    # Cut at first occurrence of LinkedIn page chrome
+    for noise in _LI_NOISE:
+        idx = value.find(noise)
+        if idx > 0:
+            value = value[:idx]
+    # Cut at profile markers that signal wrong-person data bleeding in
+    for marker in [" • 2nd", " • 3rd", " • 1st"]:
+        idx = value.find(marker)
+        if idx > 0:
+            value = value[:idx]
+    # Strip trailing follower counts (e.g. "Company Name3K" or "Title423")
+    value = re.sub(r'\d+[K+]?\s*$', '', value)
+    # Strip trailing "Connect", "Follow", "Message" buttons
+    value = re.sub(r'\s*(Connect|Follow|Message)\s*$', '', value, flags=re.I)
+    # Strip location bleed (e.g. "CompanyCity, State, Country")
+    # Only if there's no space before the city name (concatenated)
+    value = re.sub(r'([a-z])([A-Z][a-z]+,\s*[A-Z].*?)$', r'\1', value)
+    # Clean whitespace and trailing punctuation
+    value = value.strip().rstrip(",.")
+    # Hard truncate at word boundary
+    if len(value) > max_len:
+        value = value[:max_len].rsplit(" ", 1)[0].rstrip(",.")
+    return value
+
+
+def ddg_search(query, max_results=5):
+    """Search using DuckDuckGo. Returns list of {title, url, description}."""
+    if DDGS is None:
+        return []
+    try:
+        raw = list(DDGS().text(query, max_results=max_results))
+        results = []
+        for item in raw:
+            results.append({
+                "title": item.get("title", ""),
+                "url": item.get("href", ""),
+                "description": item.get("body", ""),
+            })
+        return results
+    except Exception as e:
+        print(f"  Warning: DuckDuckGo search failed: {e}")
+        return []
+
+
+def enrich_websearch_pass(name, title):
+    """Pass 0: Use Brave Search API to find LinkedIn profile + company info."""
+    # Extract company from Slack title for better search
+    company = ""
+    m = re.search(r'(?:^|\s)(?:at|@)\s+(.+?)(?:\s*\(|$)', title, re.I)
+    if m:
+        company = m.group(1).strip().rstrip(',.')
+    elif "," in title:
+        # "head of analytics, AgentSync.io" pattern
+        parts = title.split(",")
+        if len(parts) >= 2:
+            company = parts[-1].strip()
+
+    # Build search query
+    query_parts = [f'"{name}"']
+    if company:
+        query_parts.append(f'"{company}"')
+    query_parts.append("site:linkedin.com/in")
+    query = " ".join(query_parts)
+
+    results = ddg_search(query)
+    if not results:
+        # Retry without company
+        query = f'"{name}" linkedin.com/in'
+        results = ddg_search(query)
+
+    if not results:
+        return {"match_status": "not_found"}
+
+    # Find best LinkedIn /in/ URL — validate name appears in result
+    name_parts = [p.lower() for p in name.split() if len(p) > 2]
+    for r in results:
+        url = r["url"]
+        if "/in/" in url and "linkedin.com" in url:
+            # Name validation: check that the person's name appears in
+            # the search result title or URL slug to avoid wrong matches
+            result_title_lower = r.get("title", "").lower()
+            slug = url.split("/in/")[-1].strip("/").replace("-", " ").lower()
+            name_matches = sum(1 for p in name_parts if p in result_title_lower or p in slug)
+            if name_matches == 0:
+                # No name overlap at all — likely wrong person, skip this result
+                continue
+
+            result = {
+                "linkedin_url": url,
+                "match_status": "matched",
+            }
+            # Extract info from search title: "Name - Title - Company | LinkedIn"
+            title_text = r["title"].replace(" | LinkedIn", "").strip()
+            parts = [p.strip() for p in title_text.split(" - ") if p.strip()]
+            if len(parts) >= 3:
+                result["linkedin_title"] = sanitize_li_field(parts[1])
+                result["linkedin_company"] = sanitize_li_field(parts[2])
+            elif len(parts) == 2:
+                result["linkedin_company"] = sanitize_li_field(parts[1])
+
+            # Check description for "Past:" or company size hints
+            desc = r.get("description", "")
+            if "employees" in desc.lower():
+                size_match = re.search(r'([\d,]+)\s*employees', desc, re.I)
+                if size_match:
+                    result["company_size"] = size_match.group(1).replace(",", "")
+
+            # If we found a match but no company size yet, try a company size lookup
+            if not result.get("company_size") and result.get("linkedin_company"):
+                company_name = result["linkedin_company"]
+                size_results = ddg_search(f'"{company_name}" employees linkedin.com/company', max_results=3)
+                for sr in size_results:
+                    body = sr.get("description", "") + " " + sr.get("title", "")
+                    # Look for patterns like "220 employees", "51-200 employees", "View all 150 employees"
+                    size_match = re.search(r'(?:View all\s*)?([\d,]+(?:\s*-\s*[\d,]+)?)\s*employees', body, re.I)
+                    if size_match:
+                        result["company_size"] = size_match.group(1).replace(",", "").strip()
+                        break
+
+            return result
+
+    return {"match_status": "not_found"}
+
+
+def browse_cmd(cmd_str, timeout=15):
+    """Run a gstack browse command and return stdout."""
+    env = os.environ.copy()
+    env["PATH"] = BUN_PATH + ":" + env.get("PATH", "")
+    try:
+        result = subprocess.run(
+            [BROWSE_BIN] + cmd_str.split(" ", 1)[-1:] if " " not in cmd_str
+            else [BROWSE_BIN] + cmd_str.split(),
+            capture_output=True, text=True, timeout=timeout, env=env,
+        )
+        return result.stdout.strip()
+    except subprocess.TimeoutExpired:
+        return ""
+    except FileNotFoundError:
+        return ""
+
+
+def browse_run(args_list, timeout=15):
+    """Run a browse command with proper arg list."""
+    env = os.environ.copy()
+    env["PATH"] = BUN_PATH + ":" + env.get("PATH", "")
+    try:
+        result = subprocess.run(
+            [BROWSE_BIN] + args_list,
+            capture_output=True, text=True, timeout=timeout, env=env,
+        )
+        return result.stdout.strip()
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return ""
+
+
+def browse_available():
+    """Check if gstack browse binary is available."""
+    return os.path.isfile(BROWSE_BIN) and os.access(BROWSE_BIN, os.X_OK)
+
+
+def browse_goto(url, timeout=20):
+    """Navigate to a URL."""
+    return browse_run(["goto", url], timeout=timeout)
+
+
+def browse_js(expr, timeout=10):
+    """Run JavaScript in the current page."""
+    return browse_run(["js", expr], timeout=timeout)
+
+
+def browse_text(timeout=10):
+    """Get page text."""
+    return browse_run(["text"], timeout=timeout)
+
+
+def browse_ensure_session():
+    """Ensure browse is running. If not logged into LinkedIn, hand off to user."""
+    status = browse_run(["status"])
+    if "healthy" not in status:
+        print("  Starting headless browser...")
+        browse_goto("https://www.linkedin.com")
+
+    # Check if we're logged in
+    browse_goto("https://www.linkedin.com/feed/")
+    time.sleep(2)
+    url = browse_run(["url"])
+    if "/feed" not in url:
+        print("\n  LinkedIn login required. Opening browser for you to log in...")
+        browse_run(["handoff", "Please log into LinkedIn, then press Enter here."])
+        input("  Press Enter after logging in...")
+        browse_run(["resume"])
+        time.sleep(2)
+        url = browse_run(["url"])
+        if "/feed" not in url:
+            print("  ERROR: Still not logged in. Aborting.")
+            sys.exit(1)
+    print("  LinkedIn session active.")
+
+
+def enrich_search_pass(name, search_url, delay=5):
+    """Pass 1: Navigate to LinkedIn search URL, extract first result."""
+    browse_goto(search_url)
+    time.sleep(delay)
+
+    text = browse_text()
+
+    # Check for "No results found"
+    if "No results found" in text:
+        return {"match_status": "not_found"}
+
+    # Extract profile URL from the page
+    profile_url = browse_js(
+        "document.querySelector('a[href*=\"/in/\"]')?.href || ''"
+    )
+
+    # Extract first result info from page text
+    # LinkedIn search results format: "Name • Connection\nTitle\nLocation\nCurrent: Role at Company"
+    result = {
+        "linkedin_url": profile_url or "",
+        "match_status": "matched" if profile_url else "not_found",
+    }
+
+    # Try to extract title and company from search result text
+    # browse_text() returns everything on one line, so use known delimiters
+    if "Current:" in text:
+        current_match = re.search(r'Current:\s*(.+?)(?:Are these|followers|mutual connect|Load more|$)', text)
+        if current_match:
+            current_text = sanitize_li_field(current_match.group(1))
+            if " at " in current_text:
+                parts = current_text.rsplit(" at ", 1)
+                result["linkedin_title"] = sanitize_li_field(parts[0])
+                result["linkedin_company"] = sanitize_li_field(parts[1])
+            else:
+                result["linkedin_title"] = current_text
+
+    # Check for "Past:" which indicates they've moved
+    if "Past:" in text and "Current:" not in text:
+        result["match_status"] = "moved_company"
+        past_match = re.search(r'Past:\s*(.+?)(?:Are these|followers|mutual connect|Load more|$)', text)
+        if past_match:
+            result["linkedin_title"] = "(moved) " + sanitize_li_field(past_match.group(1))
+
+    return result
+
+
+def enrich_profile_pass(profile_url, delay=5):
+    """Pass 2: Navigate to profile page, extract detailed info + company size.
+
+    Flow:
+    1. Go to person's LinkedIn profile
+    2. Extract experience section (title, company, tenure)
+    3. Find first /company/ link from their experience
+    4. Navigate to /company/{slug}/about/ to get employee count
+    """
+    if not profile_url:
+        return {}
+
+    browse_goto(profile_url)
+    time.sleep(delay)
+
+    result = {}
+
+    # Extract experience section for title, company, tenure
+    exp_data = browse_js("""
+    (() => {
+        const text = document.body.textContent;
+        const expMatch = text.match(/Experience(.{0,2000}?)Education/s);
+        return expMatch ? expMatch[1].replace(/\\s+/g, ' ').trim().substring(0, 1000) : '';
+    })()
+    """)
+
+    if exp_data:
+        result["experience_raw"] = exp_data[:500]
+
+        # Extract current role details
+        # Pattern: "Title\nCompany · Full-time\nDate - Present · Duration"
+        present_match = re.search(
+            r'([\w\s,&/]+?)(?:·\s*Full-time)?\s*'
+            r'(\w+ \d{4})\s*-\s*Present\s*·\s*([\w\s]+)',
+            exp_data
+        )
+        if present_match:
+            result["linkedin_tenure"] = present_match.group(3).strip()[:50]
+            result["start_date"] = present_match.group(2).strip()[:20]
+
+    # Step 3: Find first /company/ link from their profile (current employer)
+    company_slug = browse_js("""
+    (() => {
+        const links = [...document.querySelectorAll('a[href*="/company/"]')];
+        for (const link of links) {
+            const match = link.href.match(/\\/company\\/([\\w-]+)/);
+            if (match) return match[1];
+        }
+        return '';
+    })()
+    """)
+
+    # Step 4: Navigate to company about page for employee count
+    if company_slug:
+        time.sleep(delay)
+        browse_goto(f"https://www.linkedin.com/company/{company_slug}/about/")
+        time.sleep(delay)
+
+        company_size = browse_js("""
+        (() => {
+            const text = document.body.textContent;
+            // LinkedIn about page: "201-500 employees" or "X employees on LinkedIn"
+            const range = text.match(/(\\d[\\d,]*\\s*-\\s*\\d[\\d,]*)\\s*employees/i);
+            if (range) return range[1].replace(/\\s/g, '');
+            const exact = text.match(/(\\d[\\d,]+)\\s*employees/i);
+            if (exact) return exact[1].replace(/,/g, '');
+            return '';
+        })()
+        """)
+        if company_size:
+            result["company_size"] = company_size
+
+    return result
+
+
+def enrich_company_size_only(profile_url, delay=5):
+    """Navigate to a LinkedIn profile, find company link, get employee count from company about page."""
+    if not profile_url:
+        return {}
+
+    browse_goto(profile_url)
+    time.sleep(delay)
+
+    # Find first /company/ link from their profile
+    company_slug = browse_js("""
+    (() => {
+        const links = [...document.querySelectorAll('a[href*="/company/"]')];
+        for (const link of links) {
+            const match = link.href.match(/\\/company\\/([\\w-]+)/);
+            if (match) return match[1];
+        }
+        return '';
+    })()
+    """)
+
+    if not company_slug:
+        return {}
+
+    time.sleep(delay)
+    browse_goto(f"https://www.linkedin.com/company/{company_slug}/about/")
+    time.sleep(delay)
+
+    company_size = browse_js("""
+    (() => {
+        const text = document.body.textContent;
+        const range = text.match(/(\\d[\\d,]*\\s*-\\s*\\d[\\d,]*)\\s*employees/i);
+        if (range) return range[1].replace(/\\s/g, '');
+        const exact = text.match(/(\\d[\\d,]+)\\s*employees/i);
+        if (exact) return exact[1].replace(/,/g, '');
+        return '';
+    })()
+    """)
+
+    return {"company_size": company_size} if company_size else {}
+
+
+def cmd_enrich(input_path, delay=5, limit=0, profile_pass=True, skip_browse=False,
+               company_size_only=False, tier_filter=None):
+    """Enrich a CSV with LinkedIn data. Pass 0: Brave Search API, Pass 1+2: headless browser."""
+
+    has_ddgs = DDGS is not None
+    has_browse = browse_available()
+
+    # Company-size-only mode: just browse profiles → company about pages
+    if company_size_only:
+        if not has_browse:
+            print("ERROR: --company-size-only requires headless browser (gstack browse)")
+            sys.exit(1)
+
+        with open(input_path, newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            input_columns = reader.fieldnames
+            rows = list(reader)
+
+        # Filter: has linkedin_url, no company_size, optional tier filter
+        targets = [r for r in rows if r.get("linkedin_url") and not r.get("company_size")
+                   and r.get("match_status") == "matched"]
+        if tier_filter:
+            targets = [r for r in targets if r.get("tier") == tier_filter]
+
+        print(f"Company size lookup: {len(targets)} leads to process")
+        if tier_filter:
+            print(f"  Filtered to tier: {tier_filter}")
+        if limit:
+            targets = targets[:limit]
+
+        # Check LinkedIn session
+        browse_goto("https://www.linkedin.com/feed/")
+        time.sleep(2)
+        url = browse_js("window.location.href")
+        if "login" in url or "signup" in url:
+            print("\n  ❌ Not logged into LinkedIn. Please run with browse handoff first.")
+            sys.exit(1)
+        print("  LinkedIn session active.\n")
+
+        done = 0
+        for i, target in enumerate(targets):
+            name = target["fullName"]
+            url = target["linkedin_url"]
+            print(f"  [{i+1}/{len(targets)}] {name}...", end="", flush=True)
+
+            result = enrich_company_size_only(url, delay=delay)
+            if result.get("company_size"):
+                target["company_size"] = result["company_size"]
+                print(f" 📊 {result['company_size']} emp")
+                done += 1
+            else:
+                print(" (no size found)")
+
+            # Save after every 5
+            if (i + 1) % 5 == 0 or i == len(targets) - 1:
+                with open(input_path, "w", newline="", encoding="utf-8") as f:
+                    writer = csv.DictWriter(f, fieldnames=input_columns)
+                    writer.writeheader()
+                    writer.writerows(rows)
+
+        print(f"\nDone! Got company size for {done}/{len(targets)} leads")
+        print(f"Output: {input_path}")
+        return
+
+    if not has_ddgs and not has_browse:
+        print("ERROR: No enrichment method available.")
+        print("  Option A: pip install ddgs (DuckDuckGo search — free, no API key)")
+        print("  Option B: Install gstack browse (cd ~/.claude/skills/gstack/browse && ./setup)")
+        sys.exit(1)
+
+    if has_ddgs:
+        print("  DuckDuckGo search: ✅ available")
+    else:
+        print("  DuckDuckGo search: ❌ pip install ddgs (skipping websearch pass)")
+
+    if has_browse and not skip_browse:
+        print("  Headless browser:  ✅ available")
+    else:
+        print("  Headless browser:  ❌ " + ("skipped" if skip_browse else "not available"))
+
+    # Load input CSV
+    with open(input_path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        input_columns = reader.fieldnames
+        rows = list(reader)
+
+    print(f"\nLoaded {len(rows)} rows from {input_path}")
+
+    # Load cache
+    cache_dir = os.path.join(os.path.dirname(input_path), ".cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = os.path.join(cache_dir, "linkedin_enrich.json")
+    cache = load_cache(cache_path) if os.path.exists(cache_path) else {}
+
+    # Filter: only enrich rows not yet matched (or not_searched)
+    to_enrich = []
+    for i, row in enumerate(rows):
+        status = row.get("match_status", "not_searched")
+        if status in ("not_searched", ""):
+            to_enrich.append((i, row))
+
+    if limit > 0:
+        to_enrich = to_enrich[:limit]
+
+    already_done = len(rows) - len([r for r in rows if r.get("match_status", "") in ("not_searched", "")])
+    print(f"  Already enriched: {already_done}")
+    print(f"  To enrich: {len(to_enrich)}")
+
+    if not to_enrich:
+        print("Nothing to enrich.")
+        return
+
+    enriched_count = 0
+    browse_needed = []  # Leads that websearch couldn't resolve
+
+    # === Pass 0: DuckDuckGo Search (fast, free, no LinkedIn session needed) ===
+    if has_ddgs:
+        print(f"\n--- Pass 0: WebSearch ({len(to_enrich)} leads) ---\n")
+        for idx, (row_idx, row) in enumerate(to_enrich):
+            name = row.get("fullName", "").strip()
+            slack_title = row.get("title", "")
+
+            if not name or len(name.split()) < 2:
+                rows[row_idx]["match_status"] = "skipped"
+                print(f"  [{idx+1}/{len(to_enrich)}] SKIP {name or '(empty)'}")
+                continue
+
+            cache_key = name.lower().strip()
+            if cache_key in cache and cache[cache_key].get("match_status") not in ("not_found", ""):
+                cached = cache[cache_key]
+                for k, v in cached.items():
+                    if v:
+                        rows[row_idx][k] = v
+                print(f"  [{idx+1}/{len(to_enrich)}] CACHE {name} → {cached.get('linkedin_company', '?')}")
+                enriched_count += 1
+                continue
+
+            print(f"  [{idx+1}/{len(to_enrich)}] WEB {name}...", end="", flush=True)
+            ws_result = enrich_websearch_pass(name, slack_title)
+            time.sleep(1.0)  # Gentle rate limit for DuckDuckGo
+
+            for k, v in ws_result.items():
+                if v:
+                    rows[row_idx][k] = v
+
+            if ws_result.get("match_status") == "not_found":
+                print(f" ❌")
+                browse_needed.append((row_idx, row))
+            else:
+                company = ws_result.get("linkedin_company", "")
+                url_short = (ws_result.get("linkedin_url", "") or "?")[:50]
+                size = ws_result.get("company_size", "")
+                size_str = f" ({size} emp)" if size else ""
+                print(f" ✅ {company or url_short}{size_str}")
+                cache[cache_key] = {k: rows[row_idx].get(k, "") for k in ENRICH_COLUMNS if rows[row_idx].get(k)}
+                enriched_count += 1
+
+            if (idx + 1) % 10 == 0:
+                save_cache(cache_path, cache)
+
+        save_cache(cache_path, cache)
+        print(f"\nWebSearch pass complete: {enriched_count} matched, {len(browse_needed)} need browser")
+    else:
+        # No Brave API key — all leads need browse
+        for row_idx, row in to_enrich:
+            name = row.get("fullName", "").strip()
+            if not name or len(name.split()) < 2:
+                rows[row_idx]["match_status"] = "skipped"
+                continue
+            cache_key = name.lower().strip()
+            if cache_key in cache and cache[cache_key].get("match_status") not in ("not_found", ""):
+                cached = cache[cache_key]
+                for k, v in cached.items():
+                    if v:
+                        rows[row_idx][k] = v
+                enriched_count += 1
+            else:
+                browse_needed.append((row_idx, row))
+
+    # === Pass 1+2: Headless browser for remaining leads ===
+    if browse_needed and has_browse and not skip_browse:
+        print(f"\n--- Pass 1: Browser search ({len(browse_needed)} leads, {delay}s delay) ---\n")
+        browse_ensure_session()
+
+        for idx, (row_idx, row) in enumerate(browse_needed):
+            name = row.get("fullName", "").strip()
+            search_url = row.get("linkedin_search_url", "")
+            if not search_url:
+                query = urllib.parse.quote(name)
+                search_url = f"https://www.linkedin.com/search/results/people/?keywords={query}"
+
+            cache_key = name.lower().strip()
+
+            print(f"  [{idx+1}/{len(browse_needed)}] BROWSE {name}...", end="", flush=True)
+            search_result = enrich_search_pass(name, search_url, delay=delay)
+
+            for k, v in search_result.items():
+                if v:
+                    rows[row_idx][k] = v
+
+            if search_result.get("match_status") == "not_found":
+                print(f" ❌")
+                cache[cache_key] = search_result
+            else:
+                company = search_result.get("linkedin_company", "")
+                url_short = (search_result.get("linkedin_url", "") or "?")[:60]
+                print(f" ✅ {company or url_short}")
+
+                # Pass 2: Profile details
+                if profile_pass and search_result.get("linkedin_url"):
+                    time.sleep(delay)
+                    print(f"           PROFILE...", end="", flush=True)
+                    profile_result = enrich_profile_pass(search_result["linkedin_url"], delay=delay)
+                    for k, v in profile_result.items():
+                        if v and k in ENRICH_COLUMNS:
+                            rows[row_idx][k] = v
+                    size = profile_result.get("company_size", "")
+                    print(f" {'📊 ' + size + ' emp' if size else '(no size)'}")
+
+                cache[cache_key] = {k: rows[row_idx].get(k, "") for k in ENRICH_COLUMNS if rows[row_idx].get(k)}
+                enriched_count += 1
+
+            if (idx + 1) % 5 == 0:
+                save_cache(cache_path, cache)
+
+        save_cache(cache_path, cache)
+    elif browse_needed and not has_browse:
+        print(f"\n⚠  {len(browse_needed)} leads need manual enrichment (no browser available)")
+
+    # Final cache save
+    save_cache(cache_path, cache)
+
+    # Write output
+    output_dir = os.path.dirname(input_path)
+    if "enriched" not in output_dir:
+        output_dir = os.path.join(output_dir, "enriched")
+    os.makedirs(output_dir, exist_ok=True)
+
+    basename = os.path.basename(input_path)
+    if not basename.startswith("enriched_"):
+        basename = f"enriched_{basename}"
+    output_path = os.path.join(output_dir, basename)
+
+    # Merge columns: original + enrichment columns
+    all_columns = list(ENRICH_COLUMNS)
+    for col in (input_columns or []):
+        if col not in all_columns:
+            all_columns.append(col)
+
+    with open(output_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=all_columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+    print(f"\n{'='*60}")
+    print(f"Enrichment complete!")
+    print(f"  Enriched: {enriched_count}/{len(to_enrich)}")
+    print(f"  Output: {output_path}")
+    print(f"  Cache: {cache_path}")
+
+    # Summary
+    matched = sum(1 for r in rows if r.get("match_status") == "matched")
+    moved = sum(1 for r in rows if r.get("match_status") == "moved_company")
+    not_found = sum(1 for r in rows if r.get("match_status") == "not_found")
+    skipped = sum(1 for r in rows if r.get("match_status") == "skipped")
+    remaining = sum(1 for r in rows if r.get("match_status", "") in ("not_searched", ""))
+    print(f"\n  ✅ Matched:       {matched}")
+    print(f"  🔄 Moved company: {moved}")
+    print(f"  ❌ Not found:     {not_found}")
+    print(f"  ⏭  Skipped:      {skipped}")
+    print(f"  ⬜ Remaining:     {remaining}")
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -801,11 +1790,74 @@ def main():
         help="Max messages per user (default: 100)"
     )
 
+    # prospect
+    prospect_parser = subparsers.add_parser("prospect", help="Search for lead signals in workspace chat history")
+    prospect_parser.add_argument(
+        "--keywords", default=None,
+        help='Additional keywords to search for, comma-separated (added to built-in presets)'
+    )
+    prospect_parser.add_argument(
+        "--keywords-only", default=None,
+        help='Use ONLY these keywords (skip built-in presets), comma-separated'
+    )
+    prospect_parser.add_argument(
+        "--days", type=int, default=90,
+        help="Only search messages from last N days (default: 90)"
+    )
+    prospect_parser.add_argument(
+        "--limit", type=int, default=100,
+        help="Max messages per keyword to fetch (default: 100)"
+    )
+
+    # enrich
+    enrich_parser = subparsers.add_parser("enrich", help="Enrich CSV with LinkedIn data via headless browser")
+    enrich_parser.add_argument(
+        "--input", required=True,
+        help="Path to CSV to enrich (e.g., output/getdbt/icp_shortlist.csv)"
+    )
+    enrich_parser.add_argument(
+        "--delay", type=int, default=5,
+        help="Seconds between LinkedIn requests (default: 5)"
+    )
+    enrich_parser.add_argument(
+        "--limit", type=int, default=0,
+        help="Max leads to enrich in this run (0 = all remaining, default: 0)"
+    )
+    enrich_parser.add_argument(
+        "--search-only", action="store_true",
+        help="Only do search pass, skip profile detail pass"
+    )
+    enrich_parser.add_argument(
+        "--skip-browse", action="store_true",
+        help="Only use Brave Search API, skip headless browser passes"
+    )
+    enrich_parser.add_argument(
+        "--company-size-only", action="store_true",
+        help="Only fetch company size via browse for leads that already have a linkedin_url but no company_size"
+    )
+    enrich_parser.add_argument(
+        "--tier", type=str, default=None,
+        help="Filter to specific tier (e.g., 'Decision Maker' or 'Influencer')"
+    )
+
     args = parser.parse_args()
 
     if not args.command:
         parser.print_help()
         sys.exit(1)
+
+    # Enrich doesn't need Slack auth — handle early
+    if args.command == "enrich":
+        cmd_enrich(
+            args.input,
+            delay=args.delay,
+            limit=args.limit,
+            profile_pass=not args.search_only,
+            skip_browse=args.skip_browse,
+            company_size_only=args.company_size_only,
+            tier_filter=args.tier,
+        )
+        return
 
     # Read credentials
     cookie = os.environ.get("SLACK_COOKIE", "")
@@ -848,6 +1900,11 @@ def main():
         cmd_extract(args.channels, token, cookie, workspace_url, args.dry_run)
     elif args.command == "history":
         cmd_history(args.user_ids, args.limit, token, cookie, workspace_url)
+    elif args.command == "prospect":
+        cmd_prospect(token, cookie, workspace_url,
+                     keywords_extra=args.keywords,
+                     keywords_only=args.keywords_only,
+                     days=args.days, limit=args.limit)
 
 
 if __name__ == "__main__":
