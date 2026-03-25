@@ -1,6 +1,6 @@
 # Slack Channel Scraper
 
-CLI tool to extract members from Slack channels, cross-reference users across channels, and pull message history. Built for lead generation workflows.
+CLI tool to extract members from Slack channels, cross-reference users across channels, pull message history, and enrich leads with LinkedIn data. Built for lead generation workflows.
 
 ## Setup
 
@@ -70,6 +70,41 @@ python slack_scraper.py history --user-ids "U01ABCDEF" --limit 50
 python slack_scraper.py history --user-ids "U01ABC,U02DEF" --limit 100
 ```
 
+### Search for prospect signals
+
+Search workspace messages for keywords (frustration, tool comparisons, etc.):
+
+```bash
+# Use built-in keyword presets (frustration, tool comparison, migration signals)
+python slack_scraper.py prospect
+
+# Custom keywords
+python slack_scraper.py prospect --keywords "expensive,switching,alternative"
+
+# Limit to last 30 days
+python slack_scraper.py prospect --days 30
+```
+
+### Enrich leads with LinkedIn data
+
+Enrich a CSV of leads with LinkedIn profile data (title, company, company size):
+
+```bash
+# Full pipeline: DuckDuckGo search + headless browser fallback
+python slack_scraper.py enrich --input "output/getdbt/icp_shortlist.csv"
+
+# Company size lookup only (for leads already matched)
+python slack_scraper.py enrich --input "leads.csv" --company-size-only
+
+# Filter to specific tier
+python slack_scraper.py enrich --input "leads.csv" --company-size-only --tier "Decision Maker"
+
+# Control delay between requests (default 5s)
+python slack_scraper.py enrich --input "leads.csv" --delay 10
+```
+
+Requires a headless browser (gstack browse skill) for the browser pass. DuckDuckGo search works without any additional setup.
+
 ## Output
 
 All files go to `output/{workspace_name}/`:
@@ -94,6 +129,8 @@ output/
 | extract | `{channel}_members.csv` per channel |
 | crossref | `crossref/{channel_a}_x_{channel_b}.csv` |
 | history | `user_history/user_{id}_history.csv` per user |
+| prospect | `prospects/prospect_results.csv` |
+| enrich | `enriched/enriched_{input_name}.csv` + `.cache/linkedin_enrich.json` |
 
 Profiles and channel mappings are cached in `.cache/` — re-runs skip already-fetched data.
 
